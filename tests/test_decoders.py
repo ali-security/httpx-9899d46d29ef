@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import gzip
 import io
 import typing
+import warnings
 import zlib
 
 import chardet
@@ -9,6 +11,7 @@ import pytest
 import zstandard as zstd
 
 import httpx
+from httpx import _decoders
 
 
 def test_deflate():
@@ -115,7 +118,7 @@ def test_zstd_truncated():
         httpx.Response(
             200,
             headers=headers,
-            content=compressed_body[1:3],
+            content=compressed_body[:-1],
         )
 
 
@@ -139,6 +142,112 @@ def test_zstd_multiframe():
     response = httpx.Response(200, headers=headers, content=compressed_body)
     response.read()
     assert response.content == b"foobar"
+
+
+ZSTD_FOO = zstd.compress(b"foo")
+ZSTD_BAR = zstd.compress(b"bar")
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param([ZSTD_FOO, ZSTD_BAR], id="frame-per-chunk"),
+        pytest.param([ZSTD_FOO + ZSTD_BAR[:5], ZSTD_BAR[5:]], id="split-frame"),
+        pytest.param(
+            [bytes([byte]) for byte in ZSTD_FOO + ZSTD_BAR], id="byte-per-chunk"
+        ),
+    ],
+)
+def test_zstd_frames_across_chunks(chunks):
+    headers = [(b"Content-Encoding", b"zstd")]
+    response = httpx.Response(200, headers=headers, content=iter(chunks))
+    assert response.read() == b"foobar"
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param([ZSTD_FOO + ZSTD_BAR[:-1]], id="one-chunk"),
+        pytest.param([ZSTD_FOO, ZSTD_BAR[:-1]], id="two-chunks"),
+        pytest.param([ZSTD_FOO, ZSTD_BAR[:4]], id="magic-number-only"),
+    ],
+)
+def test_zstd_complete_frame_then_truncated_frame(chunks):
+    headers = [(b"Content-Encoding", b"zstd")]
+    response = httpx.Response(200, headers=headers, content=iter(chunks))
+    with pytest.raises(httpx.DecodingError):
+        response.read()
+
+
+# A skippable frame of 16 bytes, which holds no blocks.
+ZSTD_SKIPPABLE = bytes.fromhex("50 2A 4D 18 08 00 00 00") + b"\0" * 8
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param(
+            [ZSTD_SKIPPABLE + ZSTD_FOO + ZSTD_SKIPPABLE + ZSTD_BAR + ZSTD_SKIPPABLE],
+            id="one-chunk",
+        ),
+        pytest.param(
+            [ZSTD_SKIPPABLE, ZSTD_FOO + ZSTD_SKIPPABLE, ZSTD_BAR, ZSTD_SKIPPABLE],
+            id="several-chunks",
+        ),
+    ],
+)
+def test_zstd_with_skippable_frames(chunks):
+    headers = [(b"Content-Encoding", b"zstd")]
+    response = httpx.Response(200, headers=headers, content=iter(chunks))
+    assert response.read() == b"foobar"
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param([ZSTD_SKIPPABLE + ZSTD_FOO[:-1]], id="truncated-frame"),
+        pytest.param([ZSTD_FOO + ZSTD_SKIPPABLE[:8]], id="truncated-skippable"),
+        pytest.param([ZSTD_SKIPPABLE + ZSTD_SKIPPABLE[:8]], id="truncated-second-skippable"),
+    ],
+)
+def test_zstd_truncated_with_skippable_frames(chunks):
+    headers = [(b"Content-Encoding", b"zstd")]
+    response = httpx.Response(200, headers=headers, content=iter(chunks))
+    with pytest.raises(httpx.DecodingError):
+        response.read()
+
+
+@pytest.mark.parametrize(
+    ["header_value", "compressed_body"],
+    [
+        pytest.param(b"zstd, gzip", gzip.compress(ZSTD_FOO + ZSTD_BAR), id="zstd-gzip"),
+        pytest.param(
+            b"gzip, zstd", zstd.compress(gzip.compress(b"foobar")), id="gzip-zstd"
+        ),
+        pytest.param(b"zstd, zstd", zstd.compress(ZSTD_FOO + ZSTD_BAR), id="zstd-zstd"),
+    ],
+)
+def test_zstd_with_other_encodings(header_value, compressed_body):
+    # Flushing the chain passes an empty chunk to the zstd decoder after its last frame.
+    headers = [(b"Content-Encoding", header_value)]
+    response = httpx.Response(200, headers=headers, content=compressed_body)
+    assert response.content == b"foobar"
+
+
+ZSTD_ONE_STEP = zstd.ZstdCompressor(write_checksum=True).compress(b"a" * 256 * 1024)
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param([ZSTD_ONE_STEP], id="one-chunk"),
+        pytest.param([ZSTD_ONE_STEP[:-4], ZSTD_ONE_STEP[-4:]], id="checksum-later"),
+    ],
+)
+def test_zstd_output_of_exactly_one_step(chunks):
+    headers = [(b"Content-Encoding", b"zstd")]
+    response = httpx.Response(200, headers=headers, content=iter(chunks))
+    assert [len(chunk) for chunk in response.iter_bytes()] == [256 * 1024]
 
 
 def test_multi():
@@ -180,6 +289,143 @@ def test_multi_with_identity():
         content=compressed_body,
     )
     assert response.content == body
+
+
+requires_bounded_brotli = pytest.mark.skipif(
+    not _decoders._BROTLI_CAN_BOUND_OUTPUT,
+    reason="Brotli older than 1.2 can't bound a decompression step",
+)
+
+ZEROS = b"\0" * 2**22  # 4 MiB
+BROTLI_ZEROS = bytes.fromhex("9bffff3ff82700e2b14020f7fe07")  # brotli.compress(ZEROS)
+
+
+@pytest.mark.parametrize(
+    ["header_value", "compressed_body"],
+    [
+        pytest.param(b"gzip", gzip.compress(ZEROS), id="gzip"),
+        pytest.param(b"deflate", zlib.compress(ZEROS), id="deflate"),
+        pytest.param(b"br", BROTLI_ZEROS, id="br", marks=requires_bounded_brotli),
+        pytest.param(
+            b"gzip, gzip", gzip.compress(gzip.compress(ZEROS)), id="gzip-gzip"
+        ),
+        pytest.param(
+            b"br, gzip",
+            gzip.compress(BROTLI_ZEROS),
+            id="br-gzip",
+            marks=requires_bounded_brotli,
+        ),
+        pytest.param(b"zstd", zstd.compress(ZEROS), id="zstd"),
+        pytest.param(
+            b"zstd, gzip", gzip.compress(zstd.compress(ZEROS)), id="zstd-gzip"
+        ),
+        pytest.param(
+            b"gzip, zstd", zstd.compress(gzip.compress(ZEROS)), id="gzip-zstd"
+        ),
+        pytest.param(
+            b"zstd, zstd", zstd.compress(zstd.compress(ZEROS)), id="zstd-zstd"
+        ),
+    ],
+)
+def test_highly_compressed_content_decodes_in_bounded_chunks(
+    header_value, compressed_body
+):
+    headers = [(b"Content-Encoding", header_value)]
+    response = httpx.Response(200, headers=headers, content=iter([compressed_body]))
+    chunks = list(response.iter_bytes())
+    assert b"".join(chunks) == ZEROS
+    assert max(len(chunk) for chunk in chunks) <= 512 * 1024
+
+
+def test_zstd_decompression_steps_are_bounded(monkeypatch):
+    # The `zstandard` package can't bound the output of a decompression step
+    # itself, so check the output of each step, and not only the chunks.
+    step_sizes: list[int] = []
+    zstd_decompressor = zstd.ZstdDecompressor
+
+    class RecordingDecompressObj:
+        def __init__(self) -> None:
+            self.decompressobj = zstd_decompressor().decompressobj()
+
+        def decompress(self, data: bytes) -> bytes:
+            output = self.decompressobj.decompress(data)
+            step_sizes.append(len(output))
+            return output
+
+        def __getattr__(self, name: str) -> typing.Any:
+            return getattr(self.decompressobj, name)
+
+    class RecordingDecompressor:
+        def decompressobj(self) -> RecordingDecompressObj:
+            return RecordingDecompressObj()
+
+    # Two frames of zeros, which zstd encodes as RLE blocks, its highest ratio.
+    compressed_body = zstd.compress(ZEROS) + zstd.compress(ZEROS)
+
+    monkeypatch.setattr(zstd, "ZstdDecompressor", RecordingDecompressor)
+    headers = [(b"Content-Encoding", b"zstd")]
+    response = httpx.Response(200, headers=headers, content=iter([compressed_body]))
+    chunks = list(response.iter_bytes())
+    assert b"".join(chunks) == ZEROS + ZEROS
+    assert sum(step_sizes) == 2 * len(ZEROS)
+    assert max(step_sizes) <= 256 * 1024
+    assert max(len(chunk) for chunk in chunks) <= 256 * 1024
+
+
+def test_at_most_five_content_encodings():
+    body = b"test 123"
+    compressed_body = body
+    for _ in range(5):
+        compressed_body = gzip.compress(compressed_body)
+
+    # Empty and unknown list elements don't count.
+    headers = [(b"Content-Encoding", b"gzip, gzip, gzip, gzip, gzip, foo,")]
+    response = httpx.Response(200, headers=headers, content=compressed_body)
+    assert response.content == body
+
+    headers = [(b"Content-Encoding", b"gzip, gzip, gzip, gzip, gzip, gzip")]
+    with pytest.raises(httpx.DecodingError):
+        httpx.Response(200, headers=headers, content=gzip.compress(compressed_body))
+
+
+@pytest.mark.skipif(_decoders.brotli is None, reason="Brotli isn't installed")
+def test_brotli_without_output_limit_decodes_and_warns_once(monkeypatch):
+    # Brotli older than 1.2 can't bound a decompression step: decode as before, and
+    # warn, once.
+    monkeypatch.setattr(_decoders, "_BROTLI_CAN_BOUND_OUTPUT", False)
+    monkeypatch.setattr(_decoders, "_UNBOUNDED_BROTLI_WARNED", False)
+    body = b"test 123" * 1000
+    compressed_body = _decoders.brotli.compress(body)
+    headers = [(b"Content-Encoding", b"br")]
+
+    with pytest.warns(_decoders.DependencyWarning, match="older than 1.2.0"):
+        response = httpx.Response(200, headers=headers, content=compressed_body)
+    assert response.content == body
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        response = httpx.Response(200, headers=headers, content=compressed_body)
+    assert response.content == body
+
+
+def test_decoder_returning_bytes_is_still_supported(monkeypatch):
+    # A decoder written for httpx 0.29.0 returns the decoded bytes, not an iterator.
+    class Reverse(_decoders.ContentDecoder):
+        def decode(self, data: bytes) -> bytes:  # type: ignore[override]
+            return data[::-1]
+
+        def flush(self) -> bytes:
+            return b""
+
+    monkeypatch.setitem(_decoders.SUPPORTED_DECODERS, "reverse", Reverse)
+
+    headers = [(b"Content-Encoding", b"reverse")]
+    response = httpx.Response(200, headers=headers, content=b"olleh")
+    assert response.content == b"hello"
+
+    headers = [(b"Content-Encoding", b"reverse, gzip")]
+    response = httpx.Response(200, headers=headers, content=gzip.compress(b"olleh"))
+    assert response.content == b"hello"
 
 
 @pytest.mark.anyio

@@ -91,6 +91,57 @@ def _same_origin(url: URL, other: URL) -> bool:
     )
 
 
+# A redirect or authentication challenge response that a streaming request follows is read,
+# and decoded, as before, but at most this many decoded bytes of it are kept, as a small
+# compressed body can decode into a lot of data. A larger body is closed unread, and its
+# `.content` raises `ResponseNotRead`.
+_MAX_FOLLOWED_BODY_BYTES = 1024 * 1024
+
+
+def _read_followed_response(response: Response) -> None:
+    """
+    Read a followed response like `response.read()`, up to a bounded decoded size.
+    """
+    try:
+        if not response.is_stream_consumed and not response.is_closed:
+            chunks: list[bytes] = []
+            size = 0
+            for chunk in response.iter_bytes():
+                size += len(chunk)
+                if size > _MAX_FOLLOWED_BODY_BYTES:
+                    break
+                chunks.append(chunk)
+            else:
+                response._content = b"".join(chunks)
+    finally:
+        response.close()
+
+
+async def _aread_followed_response(response: Response) -> None:
+    """
+    Read a followed response like `response.aread()`, up to a bounded decoded size.
+    """
+    try:
+        if not response.is_stream_consumed and not response.is_closed:
+            chunks: list[bytes] = []
+            size = 0
+            body = typing.cast(
+                typing.AsyncGenerator[bytes, None], response.aiter_bytes()
+            )
+            try:
+                async for chunk in body:
+                    size += len(chunk)
+                    if size > _MAX_FOLLOWED_BODY_BYTES:
+                        break
+                    chunks.append(chunk)
+                else:
+                    response._content = b"".join(chunks)
+            finally:
+                await body.aclose()
+    finally:
+        await response.aclose()
+
+
 class UseClientDefault:
     """
     For some parameters such as `auth=...` and `timeout=...` we need to be able
@@ -172,9 +223,8 @@ class BoundAsyncStream(AsyncByteStream):
         self._response = response
         self._start = start
 
-    async def __aiter__(self) -> typing.AsyncIterator[bytes]:
-        async for chunk in self._stream:
-            yield chunk
+    def __aiter__(self) -> typing.AsyncIterator[bytes]:
+        return self._stream.__aiter__()
 
     async def aclose(self) -> None:
         elapsed = time.perf_counter() - self._start
@@ -916,6 +966,7 @@ class Client(BaseClient):
             auth=auth,
             follow_redirects=follow_redirects,
             history=[],
+            stream=stream,
         )
         try:
             if not stream:
@@ -933,6 +984,7 @@ class Client(BaseClient):
         auth: Auth,
         follow_redirects: bool,
         history: list[Response],
+        stream: bool = False,
     ) -> Response:
         auth_flow = auth.sync_auth_flow(request)
         try:
@@ -943,6 +995,7 @@ class Client(BaseClient):
                     request,
                     follow_redirects=follow_redirects,
                     history=history,
+                    stream=stream,
                 )
                 try:
                     try:
@@ -951,7 +1004,10 @@ class Client(BaseClient):
                         return response
 
                     response.history = list(history)
-                    response.read()
+                    if stream:
+                        _read_followed_response(response)
+                    else:
+                        response.read()
                     request = next_request
                     history.append(response)
 
@@ -966,6 +1022,7 @@ class Client(BaseClient):
         request: Request,
         follow_redirects: bool,
         history: list[Response],
+        stream: bool = False,
     ) -> Response:
         while True:
             if len(history) > self.max_redirects:
@@ -989,7 +1046,10 @@ class Client(BaseClient):
                 history = history + [response]
 
                 if follow_redirects:
-                    response.read()
+                    if stream:
+                        _read_followed_response(response)
+                    else:
+                        response.read()
                 else:
                     response.next_request = request
                     return response
@@ -1631,6 +1691,7 @@ class AsyncClient(BaseClient):
             auth=auth,
             follow_redirects=follow_redirects,
             history=[],
+            stream=stream,
         )
         try:
             if not stream:
@@ -1648,6 +1709,7 @@ class AsyncClient(BaseClient):
         auth: Auth,
         follow_redirects: bool,
         history: list[Response],
+        stream: bool = False,
     ) -> Response:
         auth_flow = auth.async_auth_flow(request)
         try:
@@ -1658,6 +1720,7 @@ class AsyncClient(BaseClient):
                     request,
                     follow_redirects=follow_redirects,
                     history=history,
+                    stream=stream,
                 )
                 try:
                     try:
@@ -1666,7 +1729,10 @@ class AsyncClient(BaseClient):
                         return response
 
                     response.history = list(history)
-                    await response.aread()
+                    if stream:
+                        await _aread_followed_response(response)
+                    else:
+                        await response.aread()
                     request = next_request
                     history.append(response)
 
@@ -1681,6 +1747,7 @@ class AsyncClient(BaseClient):
         request: Request,
         follow_redirects: bool,
         history: list[Response],
+        stream: bool = False,
     ) -> Response:
         while True:
             if len(history) > self.max_redirects:
@@ -1705,7 +1772,10 @@ class AsyncClient(BaseClient):
                 history = history + [response]
 
                 if follow_redirects:
-                    await response.aread()
+                    if stream:
+                        await _aread_followed_response(response)
+                    else:
+                        await response.aread()
                 else:
                     response.next_request = request
                     return response

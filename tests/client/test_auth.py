@@ -4,6 +4,7 @@ Integration tests for authentication.
 Unit tests for auth classes also exist in tests/test_auth.py
 """
 
+import gzip
 import hashlib
 import netrc
 import os
@@ -82,6 +83,28 @@ class DigestApp:
             "www-authenticate": f'Digest realm="httpx@example.org", {challenge_str}',
         }
         return httpx.Response(401, headers=headers)
+
+
+class StreamingDigestApp(DigestApp):
+    """
+    A mock app that sends its Digest challenges with a streaming gzip body.
+    """
+
+    body = gzip.compress(b"Unauthorized")
+
+    def challenge_send(self, request: httpx.Request) -> httpx.Response:
+        challenge = super().challenge_send(request)
+        headers = {**challenge.headers, "content-encoding": "gzip"}
+        stream = httpx.ByteStream(self.body)
+        return httpx.Response(401, headers=headers, stream=stream)
+
+
+class LargeStreamingDigestApp(StreamingDigestApp):
+    """
+    The same, with a challenge body that decodes to more than a streaming request keeps.
+    """
+
+    body = gzip.compress(b"\0" * 2 * 1024 * 1024)
 
 
 class RepeatAuth(httpx.Auth):
@@ -683,6 +706,80 @@ def test_sync_auth_history() -> None:
     assert resp2.history == [resp1]
 
     assert len(resp1.history) == 0
+
+
+@pytest.mark.anyio
+async def test_async_streaming_auth_reads_history() -> None:
+    """
+    Test that streaming requests read the intermediate responses of an
+    authentication flow, as other requests do.
+    """
+    url = "https://example.org/"
+    auth = httpx.DigestAuth(username="user", password="password123")
+    app = StreamingDigestApp()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(app)) as client:
+        async with client.stream("GET", url, auth=auth) as response:
+            await response.aread()
+
+    assert response.status_code == 200
+    [challenge] = response.history
+    assert challenge.status_code == 401
+    assert challenge.is_closed
+    assert challenge.content == b"Unauthorized"
+
+
+def test_sync_streaming_auth_reads_history() -> None:
+    url = "https://example.org/"
+    auth = httpx.DigestAuth(username="user", password="password123")
+    app = StreamingDigestApp()
+
+    with httpx.Client(transport=httpx.MockTransport(app)) as client:
+        with client.stream("GET", url, auth=auth) as response:
+            response.read()
+
+    assert response.status_code == 200
+    [challenge] = response.history
+    assert challenge.status_code == 401
+    assert challenge.is_closed
+    assert challenge.content == b"Unauthorized"
+
+
+@pytest.mark.anyio
+async def test_async_streaming_auth_closes_large_history() -> None:
+    """
+    Test that streaming requests close an intermediate response of an
+    authentication flow that decodes to a lot of data, without keeping it.
+    """
+    url = "https://example.org/"
+    auth = httpx.DigestAuth(username="user", password="password123")
+    app = LargeStreamingDigestApp()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(app)) as client:
+        async with client.stream("GET", url, auth=auth) as response:
+            await response.aread()
+
+    assert response.status_code == 200
+    [challenge] = response.history
+    assert challenge.is_closed
+    with pytest.raises(httpx.ResponseNotRead):
+        challenge.content  # noqa: B018
+
+
+def test_sync_streaming_auth_closes_large_history() -> None:
+    url = "https://example.org/"
+    auth = httpx.DigestAuth(username="user", password="password123")
+    app = LargeStreamingDigestApp()
+
+    with httpx.Client(transport=httpx.MockTransport(app)) as client:
+        with client.stream("GET", url, auth=auth) as response:
+            response.read()
+
+    assert response.status_code == 200
+    [challenge] = response.history
+    assert challenge.is_closed
+    with pytest.raises(httpx.ResponseNotRead):
+        challenge.content  # noqa: B018
 
 
 class ConsumeBodyTransport(httpx.MockTransport):
